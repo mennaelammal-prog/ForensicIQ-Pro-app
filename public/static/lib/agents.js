@@ -139,22 +139,25 @@
       if (areasCovered.has('earnings_quality') && !plan.steps.some((s) => s.tool === 'receivables')) {
         added.push(plan.addStep(new InvestigationStep({ tool: 'receivables', label: `${ForensicTools.registry.receivables.label} (follow-up)`, riskArea: 'revenue_recognition' })));
       }
-      // If nothing new to add, force a re-run of the highest-value tool with wider params (extended confirmation).
-      if (added.length === 0) {
-        const focusArea = strongEvidence[0]?.riskArea || 'revenue_recognition';
-        const tool = pickToolForArea(focusArea);
-        added.push(plan.addStep(new InvestigationStep({ tool, label: `${ForensicTools.registry[tool].label} (extended confirmation)`, riskArea: focusArea, params: { extended: true } })));
-      }
 
       plan.iteration += 1;
-      this.log('Planner', `Replan iteration ${plan.iteration}: added ${added.length} follow-up step(s) targeting [${Array.from(areasCovered).join(', ')}].`, 'info');
+      if (added.length === 0) {
+        // No genuinely new follow-up step exists for the current evidence — every
+        // tool that could corroborate these risk areas has already run. Re-running
+        // an identical tool on identical, unchanged data would only produce a
+        // duplicate Evidence entry (same finding, same confidence), which inflates
+        // "corroboration" without adding real signal. Instead we deliberately add
+        // NOTHING and let the reflexion loop advance on its existing evidence: the
+        // Critic will re-evaluate on the next pass and, per the documented
+        // escalation policy ("max iterations reached without hitting the 80%
+        // confidence threshold"), naturally escalate for human review once
+        // MAX_ITERATIONS is reached — rather than fabricating false confirmation.
+        this.log('Planner', `Replan iteration ${plan.iteration}: no new corroborating tool available for [${Array.from(areasCovered).join(', ')}] — no follow-up step added; will escalate if confidence does not improve by max iterations.`, 'warn');
+      } else {
+        this.log('Planner', `Replan iteration ${plan.iteration}: added ${added.length} follow-up step(s) targeting [${Array.from(areasCovered).join(', ')}].`, 'info');
+      }
       return plan;
     }
-  }
-
-  function pickToolForArea(area) {
-    const found = Object.entries(ForensicTools.registry).find(([, t]) => t.riskAreas.includes(area));
-    return found ? found[0] : 'margin';
   }
 
   // --------------------------------------------------------------------
@@ -356,7 +359,12 @@
       const strong = plan.evidence.filter((e) => critique.strongSignals.includes(e.id));
       const sorted = [...strong].sort((a, b) => b.effectiveConfidence - a.effectiveConfidence);
       const keyFindings = sorted.slice(0, 6).map((e) => e.finding);
-      const requiresHumanReview = critique.decision === 'escalate' || critique.overallConfidence < CONFIDENCE_ESCALATE_THRESHOLD;
+      // Human review is only warranted when the Critic actually escalates.
+      // A "stop" decision means the Critic found no strong signals — a confident
+      // negative/false-positive conclusion — and should NOT be flagged for
+      // human review just because overall confidence also happens to be low
+      // (low confidence is expected and correct in a clean-company case).
+      const requiresHumanReview = critique.decision === 'escalate';
 
       const recommendations = [];
       const areas = new Set(strong.map((e) => e.riskArea));
