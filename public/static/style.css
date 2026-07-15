@@ -1,1 +1,80 @@
-h1 { font-family: Arial, Helvetica, sans-serif; }
+/* ForensicIQ Pro v5.0 — custom styles layered on top of Tailwind CDN */
+
+* { scrollbar-width: thin; scrollbar-color: #475569 #0f172a; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: #0f172a; }
+::-webkit-scrollbar-thumb { background: #475569; border-radius: 4px; }
+
+#drop-zone.drop-active {
+  border-color: #06b6d4;
+  background-color: rgba(6, 182, 212, 0.08);
+}
+
+/* ---------------- Agent cards ---------------- */
+.agent-card { transition: border-color .3s, box-shadow .3s; }
+.agent-card[data-status="planning"],
+.agent-card[data-status="executing"],
+.agent-card[data-status="critiquing"] {
+  border-color: #22d3ee;
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, .25), 0 0 24px rgba(34, 211, 238, .12);
+}
+.agent-card .agent-status-pill { text-transform: uppercase; letter-spacing: .04em; font-weight: 600; }
+.agent-card[data-status="planning"] .agent-status-pill,
+.agent-card[data-status="executing"] .agent-status-pill,
+.agent-card[data-status="critiquing"] .agent-status-pill {
+  background: rgba(34, 211, 238, .18);
+  color: #67e8f9;
+  position: relative;
+  overflow: hidden;
+}
+.agent-card[data-status="planning"] .agent-status-pill::after,
+.agent-card[data-status="executing"] .agent-status-pill::after,
+.agent-card[data-status="critiquing"] .agent-status-pill::after {
+  content: "";
+  position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,.35), transparent);
+  animation: shimmer 1.4s infinite;
+}
+@keyframes shimmer { 0% { transform: translateX(-100%); } 100% { transform: translateX(100%); } }
+
+/* ---------------- Step cards ---------------- */
+.step-card {
+  border-left: 3px solid #475569;
+  transition: all .25s;
+}
+.step-card[data-status="pending"] { border-left-color: #475569; opacity: .7; }
+.step-card[data-status="running"] { border-left-color: #eab308; box-shadow: 0 0 16px rgba(234, 179, 8, .18); }
+.step-card[data-status="completed"] { border-left-color: #22c55e; }
+.step-card[data-status="failed"] { border-left-color: #ef4444; }
+.step-card[data-status="skipped"] { border-left-color: #64748b; opacity: .5; }
+
+/* ---------------- Evidence cards ---------------- */
+.evidence-card { border-left: 3px solid #475569; animation: fadeIn .35s ease; }
+.evidence-card[data-severity="critical"] { border-left-color: #ef4444; }
+.evidence-card[data-severity="high"] { border-left-color: #f97316; }
+.evidence-card[data-severity="medium"] { border-left-color: #3b82f6; }
+.evidence-card[data-severity="low"] { border-left-color: #22c55e; }
+
+.severity-badge { font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 999px; text-transform: uppercase; letter-spacing: .03em; }
+.severity-badge.critical { background: rgba(239, 68, 68, .18); color: #fca5a5; }
+.severity-badge.high { background: rgba(249, 115, 22, .18); color: #fdba74; }
+.severity-badge.medium { background: rgba(59, 130, 246, .18); color: #93c5fd; }
+.severity-badge.low { background: rgba(34, 197, 94, .18); color: #86efac; }
+
+@keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+/* ---------------- System log ---------------- */
+.log-line { padding: 2px 0; word-break: break-word; }
+.log-line .log-time { color: #64748b; }
+.log-line .log-agent { font-weight: 700; }
+.log-line[data-level="info"] .log-agent { color: #60a5fa; }
+.log-line[data-level="success"] .log-agent { color: #34d399; }
+.log-line[data-level="warn"] .log-agent { color: #fbbf24; }
+.log-line[data-level="error"] .log-agent { color: #f87171; }
+
+/* ---------------- Misc ---------------- */
+.confidence-ring { transition: stroke-dasharray 1s ease; }
+
+@media (max-width: 640px) {
+  #app-header h1 { font-size: .95rem; }
+}
