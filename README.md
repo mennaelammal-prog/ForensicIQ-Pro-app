@@ -26,7 +26,7 @@
 
 ## URLs
 - **Local dev (sandbox)**: http://localhost:3000
-- **Production**: _(pending deploy — see Deployment section)_
+- **Production**: https://d0b6a827-6055-413a-a96b-ad285906a11c.vip.gensparksite.com
 - **API**:
   - `GET  /api/health` — health check
   - `GET  /api/memory/similar?industry=&risk_area=&limit=` — query similar prior cases
@@ -49,9 +49,9 @@
 5. Click **Case History** in the header to review prior investigations stored in memory.
 
 ## Deployment
-- **Platform**: Cloudflare Pages (Hono framework, edge runtime)
-- **Status**: 🚧 Built and verified locally; not yet deployed to production Cloudflare account
-- **Tech Stack**: Hono + TypeScript (backend/API) · Vanilla JS agent/tools engine (frontend, CDN-free logic) · Tailwind CSS (CDN) · Chart.js, SheetJS, dayjs (CDN) · Cloudflare D1 (case memory)
+- **Platform**: Cloudflare Workers for Platform (Genspark-hosted account), Hono framework, edge runtime
+- **Status**: ✅ Live — deployed and verified (page load, `/api/health`, `/api/memory/cases`, static assets all return 200; zero JS console errors)
+- **Tech Stack**: Hono + TypeScript (backend/API) · Vanilla JS agent/tools engine (frontend, CDN-free logic) · Tailwind CSS (CDN) · Chart.js, SheetJS, dayjs (CDN) · Cloudflare D1 (case memory, managed database `d0b6a827-6055-413a-a96b-ad285906a11c-db`)
 - **Local dev**: `npm run build && pm2 start ecosystem.config.cjs` (wrangler pages dev with local D1)
 - **Last Updated**: 2026-07-15
 
