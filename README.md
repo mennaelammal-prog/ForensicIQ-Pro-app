@@ -41,6 +41,21 @@
   - **Cloudflare D1** (`webapp-production` database, table `case_memories`) stores only compact, anonymized case *summaries* (confidence, key findings, recommendations, evidence metadata) to power memory-augmented planning across sessions.
   - Falls back to `localStorage` automatically if D1 is not reachable.
 
+## Testing / Example Datasets
+The repo includes `test-data/` — 5 ready-to-use example files covering different formats and scenarios, so you can try the full import → investigate → report pipeline yourself:
+
+| File | Format | Scenario | What it demonstrates |
+|---|---|---|---|
+| `1_clean_company_financials.csv` | CSV, standard column names | 3 years, healthy bank | No related transactions; Critic should reach **decision: stop** (no strong signals) with **no human review required** |
+| `2_suspicious_financials_altnames.csv` + `2_suspicious_transactions.csv` | CSV pair, **alternate/aliased column names** (e.g. "Total Revenue", "Fiscal Year", "From Account") | 2 years + 53-txn ledger, fraud scenario | Tests the field-aliasing engine; ledger contains related-party payments, a 3-node circular payment chain, and high-risk-jurisdiction counterparties — should escalate with high confidence |
+| `3_healthy_company.json` | Single all-in-one JSON (financials + transactions combined) | 2 years, 32 clean transactions | Tests the combined-JSON import path; mostly clean but a mild Benford deviation keeps confidence in the mid-range |
+| `4_distressed_singleyear.csv` | CSV, single year only | Going-concern distress, no transaction ledger | Tests graceful degradation — Beneish (needs ≥2 years) and Benford (needs ≥30 txns) report "insufficient data" instead of erroring; Altman Z'-Score alone still triggers a critical distress-zone escalation |
+| `5_multisheet_workbook.xlsx` | Multi-sheet Excel workbook ("Financial Statements" + "Transaction Ledger" sheets) | 2 years + 45-txn ledger, fraud scenario | Tests the multi-sheet XLSX auto-detection (financials sheet vs. ledger sheet by name/shape) |
+
+All 5 were validated end-to-end with a Node.js harness that loads the actual production JS modules (`models.js`, `tools.js`, `agents.js`, `fileImport.js`) unmodified — confirming file parsing, field aliasing, and all 7 forensic tools produce correct, sensible results across every format.
+
+To test in the live app: download any file above, drag it onto the drop zone (or use "Browse Files"), then click **Start Investigation**.
+
 ## User Guide
 1. **Import data**: drag a CSV/XLSX/JSON file onto the drop zone, click "Browse Files", paste CSV/JSON text anywhere on the page, use "Manual Entry" for a quick 2-year form, or click **"Load Sample Case"** for an instant demo with seeded red flags.
 2. **Case Setup**: confirm/enter the Entity Name and Industry; optionally list risk areas to prioritize (e.g. `revenue_recognition, related_parties`).
@@ -55,9 +70,12 @@
 - **Local dev**: `npm run build && pm2 start ecosystem.config.cjs` (wrangler pages dev with local D1)
 - **Last Updated**: 2026-07-15
 
+## Known Fixes Applied
+- **Fixed**: `requiresHumanReview` was previously flagged `true` for a confident "stop" decision (no strong signals — likely a false positive) whenever raw confidence was below 60%, even though "stop" is meant to be a conclusive negative finding. Now human review is only triggered by an actual `escalate` decision.
+- **Fixed**: the Planner's replan fallback used to re-run the same tool with an unused `extended` parameter when no genuinely new follow-up step existed, producing exact-duplicate Evidence entries (and duplicated Key Findings) across iterations. The Planner now recognizes when no new corroborating step is available and lets the Critic's existing max-iterations escalation path handle natural convergence instead.
+
 ## Not Yet Implemented / Next Steps
 - Real LLM-backed Planner/Critic (current agents use deterministic heuristics — scaffolded for swapping in GPT-4/Claude per the original architecture notes)
 - Chart.js visualizations of multi-year trend lines (library is loaded but not yet wired into the UI)
 - PDF export of the investigation report (JSON export is implemented)
 - Multi-entity portfolio view / batch investigations
-- Production Cloudflare deployment (needs `wrangler d1 create` against a real account + `database_id` in `wrangler.jsonc`)
