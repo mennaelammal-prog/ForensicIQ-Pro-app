@@ -388,6 +388,143 @@
   }
 
   // ---------------------------------------------------------------------
+  // 5b. Relationship-network analysis — social network analysis measures
+  //     (degree, density, connectivity) applied to the counterparty graph,
+  //     per the link-analysis methodology in the source text: a node's
+  //     degree signals its influence/control within the network, and
+  //     density/connectivity signal how disruptable (i.e. how centralized
+  //     around one or few actors) the network is.
+  // ---------------------------------------------------------------------
+  const MAX_NETWORK_NODES = 200; // cap connectivity BFS for performance on large ledgers
+
+  function networkAnalysis(data) {
+    const txns = data.transactions || [];
+    if (txns.length < 5) {
+      return [new Evidence({
+        sourceTool: 'network_analysis', riskArea: 'related_parties',
+        finding: 'Relationship-network analysis requires ≥5 transactions — insufficient data.',
+        severity: 'low', confidence: 0.2, supportingData: { count: txns.length }
+      })];
+    }
+
+    // Build an undirected graph: node per account/counterparty, edge per txn pair.
+    const adjacency = new Map(); // node -> Set(neighbor)
+    const accountCounts = new Map(); // to find the entity's own "self" node (modal account value)
+    const edgeSet = new Set(); // "a|b" deduped, a<b lexically
+    txns.forEach((t) => {
+      const from = String(t.account || 'ENTITY').trim();
+      const to = String(t.counterparty || '').trim();
+      if (!from || !to || from === to) return;
+      accountCounts.set(from, (accountCounts.get(from) || 0) + 1);
+      if (!adjacency.has(from)) adjacency.set(from, new Set());
+      if (!adjacency.has(to)) adjacency.set(to, new Set());
+      adjacency.get(from).add(to);
+      adjacency.get(to).add(from);
+      const key = [from, to].sort().join('|');
+      edgeSet.add(key);
+    });
+
+    const nodes = Array.from(adjacency.keys());
+    if (nodes.length < 3) {
+      return [new Evidence({
+        sourceTool: 'network_analysis', riskArea: 'related_parties',
+        finding: `Only ${nodes.length} distinct part(y/ies) in the ledger — too few to map a relationship network.`,
+        severity: 'low', confidence: 0.2, supportingData: { nodeCount: nodes.length }
+      })];
+    }
+
+    // The entity's own account is whichever value appears most often as `account` —
+    // it is expected to have high degree (it pays/receives from everyone) and is
+    // excluded from "hub" flagging so we surface actual third-party intermediaries.
+    let selfNode = 'ENTITY';
+    let selfCount = -1;
+    accountCounts.forEach((count, node) => { if (count > selfCount) { selfCount = count; selfNode = node; } });
+
+    const degrees = nodes.map((n) => ({ node: n, degree: adjacency.get(n).size })).sort((a, b) => b.degree - a.degree);
+    const nonSelfDegrees = degrees.filter((d) => d.node !== selfNode);
+    const edgeCount = edgeSet.size;
+    const maxPossibleEdges = (nodes.length * (nodes.length - 1)) / 2;
+    const density = maxPossibleEdges > 0 ? edgeCount / maxPossibleEdges : 0;
+
+    // Edges that do NOT touch the entity's own node — i.e. counterparties
+    // transacting directly with each other rather than only with the entity.
+    // Ordinary arm's-length vendor/customer activity produces none of these;
+    // their presence is itself the signal (per the book's "density" concept,
+    // narrowed to what this schema can actually support).
+    const nonSelfEdges = Array.from(edgeSet).filter((key) => !key.split('|').includes(selfNode));
+
+    const evidence = [];
+
+    const hub = nonSelfDegrees[0];
+    const hubIsIntermediary = hub && hub.degree >= 3 && accountCounts.has(hub.node); // also acts as a payer elsewhere
+    if (hub && hub.degree >= 3) {
+      evidence.push(new Evidence({
+        sourceTool: 'network_hub',
+        riskArea: 'related_parties',
+        finding: hubIsIntermediary
+          ? `"${hub.node}" has the highest degree (${hub.degree} connections) among third parties and itself appears as a paying account elsewhere in the ledger — consistent with an intermediary routing funds between other parties rather than a simple vendor/customer relationship.`
+          : `"${hub.node}" is the most-connected third party in the ledger (${hub.degree} connections) — the most influential node in the network per degree centrality; worth verifying as a legitimate, arm's-length counterparty.`,
+        severity: hubIsIntermediary ? 'high' : 'medium',
+        confidence: hubIsIntermediary ? 0.62 : 0.45,
+        supportingData: { hub: hub.node, degree: hub.degree, isIntermediary: !!hubIsIntermediary, topDegrees: degrees.slice(0, 5) }
+      }));
+    }
+
+    if (nonSelfEdges.length > 0) {
+      const shareOfEdges = nonSelfEdges.length / edgeCount;
+      evidence.push(new Evidence({
+        sourceTool: 'network_density',
+        riskArea: 'related_parties',
+        finding: `${nonSelfEdges.length} counterparty-to-counterparty relationship(s) exist outside the entity's own account activity (${pct(shareOfEdges)} of all mapped relationships) — a denser, more interconnected network than typical arm's-length vendor/customer activity, consistent with a closed circle of related parties.`,
+        severity: nonSelfEdges.length >= 3 ? 'high' : 'medium',
+        confidence: nonSelfEdges.length >= 3 ? 0.6 : 0.45,
+        supportingData: { nonSelfEdgeCount: nonSelfEdges.length, totalEdges: edgeCount, shareOfEdges: round(shareOfEdges, 3), density: round(density, 4), sample: nonSelfEdges.slice(0, 5) }
+      }));
+    }
+
+    // Connectivity: how much of the network depends on the hub node (BFS reachability).
+    // Capped for performance; skipped silently on very large ledgers.
+    if (hub && nodes.length <= MAX_NETWORK_NODES) {
+      const reachable = bfsReachable(adjacency, hub.node);
+      const reachShare = reachable.size / nodes.length;
+      if (reachShare >= 0.5 && nodes.length >= 5) {
+        evidence.push(new Evidence({
+          sourceTool: 'network_connectivity',
+          riskArea: 'related_parties',
+          finding: `${pct(reachShare)} of all mapped parties are reachable through "${hub.node}" — the network is heavily dependent on this single actor, meaning removing/isolating it would fragment most of the mapped relationships (low connectivity redundancy, i.e. high disruption vulnerability).`,
+          severity: 'medium',
+          confidence: 0.4,
+          supportingData: { hub: hub.node, reachableCount: reachable.size, totalNodes: nodes.length, reachShare: round(reachShare, 3) }
+        }));
+      }
+    }
+
+    if (evidence.length === 0) {
+      evidence.push(new Evidence({
+        sourceTool: 'network_analysis', riskArea: 'related_parties',
+        finding: `Relationship network maps to ${nodes.length} parties and ${edgeCount} connections with no unusual hub or counterparty-to-counterparty activity — consistent with ordinary arm's-length dealings.`,
+        severity: 'low', confidence: 0.3,
+        supportingData: { nodeCount: nodes.length, edgeCount, density: round(density, 4) }
+      }));
+    }
+    return evidence;
+  }
+
+  function bfsReachable(adjacency, start) {
+    const visited = new Set([start]);
+    const queue = [start];
+    while (queue.length) {
+      const cur = queue.shift();
+      const neighbors = adjacency.get(cur);
+      if (!neighbors) continue;
+      for (const n of neighbors) {
+        if (!visited.has(n)) { visited.add(n); queue.push(n); }
+      }
+    }
+    return visited;
+  }
+
+  // ---------------------------------------------------------------------
   // 6. Jurisdiction / high-risk geography heuristic (transaction metadata)
   // ---------------------------------------------------------------------
   const HIGH_RISK_JURISDICTIONS = [
@@ -840,6 +977,109 @@
   }
 
   // ---------------------------------------------------------------------
+  // 13. Capital Expenditures cycle scan (the 5th accounting cycle: capital
+  //     acquisition/financing — debt, equity, interest, dividends). Flags
+  //     debt growing faster than the operations that would service it,
+  //     leverage relative to earnings capacity, distributions funded by
+  //     borrowing rather than earnings, and financing-related transactions
+  //     routed through related parties or informal documentation.
+  // ---------------------------------------------------------------------
+  const FINANCING_KEYWORDS = ['loan', 'note payable', 'line of credit', 'mortgage', 'bond', 'capital contribution', 'dividend', 'distribution', 'debenture', 'credit facility'];
+
+  function capitalExpendituresAnalysis(data) {
+    const years = data.years;
+    const evidence = [];
+
+    if (years.length < 1) {
+      return [new Evidence({
+        sourceTool: 'capital_expenditures', riskArea: 'capital_expenditures',
+        finding: 'Capital expenditures cycle analysis requires at least 1 year of financials.',
+        severity: 'low', confidence: 0.2
+      })];
+    }
+
+    const t = years[years.length - 1];
+    const p = years.length >= 2 ? years[years.length - 2] : null;
+
+    if (p) {
+      // Leverage/serviceability: debt relative to earnings capacity (EBIT + D&A
+      // as a proxy for EBITDA — the classic "how many years of cash-generating
+      // capacity would it take to retire this debt" leverage multiple).
+      const ebitda = t.ebit + (t.depreciation || 0);
+      const debtToEbitda = safeDiv(t.ltDebt, ebitda);
+      const debtGrowth = safeDiv(t.ltDebt - p.ltDebt, p.ltDebt);
+      const assetGrowth = safeDiv(t.totalAssets - p.totalAssets, p.totalAssets);
+      const revGrowth = safeDiv(t.revenue - p.revenue, p.revenue);
+      const debtOutpacing = isFinite(debtGrowth) && isFinite(revGrowth) && debtGrowth - revGrowth > 0.3;
+      const leverageHigh = isFinite(debtToEbitda) && debtToEbitda > 4;
+
+      if (debtOutpacing || leverageHigh) {
+        const parts = [];
+        if (leverageHigh) parts.push(`long-term debt is ${round(debtToEbitda, 1)}x EBITDA-equivalent earnings capacity (>4x is elevated)`);
+        if (debtOutpacing) parts.push(`long-term debt grew ${pct(debtGrowth)} vs. revenue growth of ${pct(revGrowth)} — borrowing materially outpacing the operations that would service it`);
+        evidence.push(new Evidence({
+          sourceTool: 'capex_leverage',
+          riskArea: 'capital_expenditures',
+          finding: `${parts.join('; ')} — worth verifying the borrowed funds were used for their stated/authorized purpose rather than to mask operating shortfalls (per the classic over-extension pattern in financing-cycle fraud).`,
+          severity: leverageHigh && debtOutpacing ? 'high' : 'medium',
+          confidence: leverageHigh && debtOutpacing ? 0.58 : 0.45,
+          supportingData: {
+            debtToEbitda: isFinite(debtToEbitda) ? round(debtToEbitda, 2) : null,
+            debtGrowth: isFinite(debtGrowth) ? round(debtGrowth, 4) : null,
+            assetGrowth: isFinite(assetGrowth) ? round(assetGrowth, 4) : null,
+            revenueGrowth: isFinite(revGrowth) ? round(revGrowth, 4) : null,
+            year: t.year
+          }
+        }));
+      }
+
+      // Distributions funded by borrowing: retained earnings fell by more than
+      // net income would explain (i.e. large implied dividends/distributions)
+      // in the same year debt rose — classic "borrowing to fund payouts."
+      const impliedDistributions = p.retainedEarnings + t.netIncome - t.retainedEarnings;
+      const distributionsHeavy = isFinite(impliedDistributions) && t.netIncome > 0 && impliedDistributions > t.netIncome * 0.5;
+      if (distributionsHeavy && isFinite(debtGrowth) && debtGrowth > 0.1) {
+        evidence.push(new Evidence({
+          sourceTool: 'capex_distributions',
+          riskArea: 'capital_expenditures',
+          finding: `Implied distributions/dividends of ~${fmtMoney(impliedDistributions, data.currency)} (${pct(safeDiv(impliedDistributions, t.netIncome))} of net income) occurred in the same year long-term debt grew ${pct(debtGrowth)} — consistent with distributions funded by borrowing rather than earnings.`,
+          severity: 'medium',
+          confidence: 0.5,
+          supportingData: { impliedDistributions: round(impliedDistributions, 2), netIncome: round(t.netIncome, 2), debtGrowth: round(debtGrowth, 4), year: t.year }
+        }));
+      }
+    }
+
+    // Ledger scan: financing-related transactions with related parties or thin documentation.
+    const txns = data.transactions || [];
+    const financingTxns = txns.filter((tx) => {
+      const text = `${tx.description || ''}`.toLowerCase();
+      return FINANCING_KEYWORDS.some((k) => text.includes(k));
+    });
+    const relatedFinancingTxns = financingTxns.filter((tx) => tx.isRelatedParty);
+    if (relatedFinancingTxns.length > 0) {
+      const total = relatedFinancingTxns.reduce((s, tx) => s + Math.abs(tx.amount), 0);
+      evidence.push(new Evidence({
+        sourceTool: 'capex_related_financing',
+        riskArea: 'capital_expenditures',
+        finding: `${relatedFinancingTxns.length} financing-related transaction(s) (loans, notes, capital contributions, dividends) totaling ${fmtMoney(total, data.currency)} routed through related parties — capital transactions warrant board/lender authorization documentation, not just related-party disclosure.`,
+        severity: relatedFinancingTxns.length >= 3 ? 'high' : 'medium',
+        confidence: relatedFinancingTxns.length >= 3 ? 0.55 : 0.4,
+        supportingData: { count: relatedFinancingTxns.length, totalAmount: round(total, 2) }
+      }));
+    }
+
+    if (evidence.length === 0) {
+      evidence.push(new Evidence({
+        sourceTool: 'capital_expenditures', riskArea: 'capital_expenditures',
+        finding: 'No material leverage, distribution, or related-party financing red flags found in the capital expenditures (financing) cycle.',
+        severity: 'low', confidence: 0.3
+      }));
+    }
+    return evidence;
+  }
+
+  // ---------------------------------------------------------------------
   // Tool registry — keyed by the string used in InvestigationStep.tool
   // ---------------------------------------------------------------------
   global.ForensicTools = {
@@ -855,7 +1095,9 @@
       statistical_outliers: { label: 'Statistical outlier scan (Z-score/IQR)', fn: statisticalOutliers, riskAreas: ['transaction_integrity'] },
       liquidity_ratios: { label: 'Liquidity, leverage & efficiency ratios', fn: liquidityRatios, riskAreas: ['financial_health'] },
       payroll_fraud: { label: 'Payroll cycle fraud scan (ghost employees)', fn: payrollFraudScan, riskAreas: ['personnel_payroll'] },
-      temporal_anomaly: { label: 'Temporal anomaly scan (weekend/holiday/period-end)', fn: temporalAnomalyScan, riskAreas: ['transaction_integrity'] }
+      temporal_anomaly: { label: 'Temporal anomaly scan (weekend/holiday/period-end)', fn: temporalAnomalyScan, riskAreas: ['transaction_integrity'] },
+      network_analysis: { label: 'Relationship-network analysis (degree/density/connectivity)', fn: networkAnalysis, riskAreas: ['related_parties'] },
+      capital_expenditures: { label: 'Capital expenditures cycle scan (leverage/financing)', fn: capitalExpendituresAnalysis, riskAreas: ['capital_expenditures'] }
     },
     run(toolKey, data, params) {
       const tool = this.registry[toolKey];

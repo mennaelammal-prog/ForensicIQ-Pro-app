@@ -110,10 +110,12 @@
 
       plan.addStep(new InvestigationStep({ tool: 'benford', label: ForensicTools.registry.benford.label, riskArea: 'transaction_integrity' }));
       plan.addStep(new InvestigationStep({ tool: 'related_party', label: ForensicTools.registry.related_party.label, riskArea: 'related_parties' }));
+      plan.addStep(new InvestigationStep({ tool: 'network_analysis', label: ForensicTools.registry.network_analysis.label, riskArea: 'related_parties' }));
       plan.addStep(new InvestigationStep({ tool: 'jurisdiction_risk', label: ForensicTools.registry.jurisdiction_risk.label, riskArea: 'aml_jurisdiction' }));
       plan.addStep(new InvestigationStep({ tool: 'duplicate_detection', label: ForensicTools.registry.duplicate_detection.label, riskArea: 'purchases_payments' }));
       plan.addStep(new InvestigationStep({ tool: 'statistical_outliers', label: ForensicTools.registry.statistical_outliers.label, riskArea: 'transaction_integrity' }));
       plan.addStep(new InvestigationStep({ tool: 'temporal_anomaly', label: ForensicTools.registry.temporal_anomaly.label, riskArea: 'transaction_integrity' }));
+      plan.addStep(new InvestigationStep({ tool: 'capital_expenditures', label: ForensicTools.registry.capital_expenditures.label, riskArea: 'capital_expenditures' }));
       if ((data && data.payroll && data.payroll.length) || riskAreas.includes('personnel_payroll')) {
         plan.addStep(new InvestigationStep({ tool: 'payroll_fraud', label: ForensicTools.registry.payroll_fraud.label, riskArea: 'personnel_payroll' }));
       }
@@ -383,6 +385,7 @@
       if (areas.has('purchases_payments')) recommendations.push('Audit the vendor master file and payment-approval workflow for duplicate-invoice controls.');
       if (areas.has('personnel_payroll')) recommendations.push('Reconcile the payroll register against HR termination records and verify SSN/bank-account uniqueness per employee.');
       if (areas.has('transaction_integrity')) recommendations.push('Pull manual journal-entry and approval logs for the flagged transactions to confirm business purpose and authorization.');
+      if (areas.has('capital_expenditures')) recommendations.push('Obtain board/lender authorization documentation for financing transactions and verify borrowed funds were used for their stated purpose.');
       if (requiresHumanReview) recommendations.push('Escalate to a senior forensic examiner / legal counsel for human review before drawing conclusions.');
       if (recommendations.length === 0) recommendations.push('No material red flags found — proceed with standard audit procedures.');
 
