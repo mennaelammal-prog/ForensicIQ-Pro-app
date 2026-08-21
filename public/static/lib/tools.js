@@ -459,6 +459,387 @@
   }
 
   // ---------------------------------------------------------------------
+  // 8. Duplicate payment / invoice detection (Purchases & Payments cycle)
+  //    Composite-key hashing: same counterparty + same amount within a
+  //    short date window is the classic duplicate-payment fingerprint
+  //    (accidental double-pay, or deliberate skimming/kickback scheme).
+  // ---------------------------------------------------------------------
+  function duplicateDetection(data) {
+    const txns = (data.transactions || []).filter((t) => t.amount && t.date);
+    if (txns.length < 2) {
+      return [new Evidence({
+        sourceTool: 'duplicate_detection', riskArea: 'purchases_payments',
+        finding: 'Duplicate-payment scan requires ≥2 dated transactions — insufficient data.',
+        severity: 'low', confidence: 0.2, supportingData: { count: txns.length }
+      })];
+    }
+
+    const DATE_WINDOW_DAYS = 5;
+    const sorted = [...txns].sort((a, b) => new Date(a.date) - new Date(b.date));
+    const groups = new Map(); // "counterparty|amount" -> [txns within window, chained]
+    const pairs = [];
+
+    for (let i = 0; i < sorted.length; i++) {
+      for (let j = i + 1; j < sorted.length; j++) {
+        const a = sorted[i], b = sorted[j];
+        const dayGap = Math.abs((new Date(b.date) - new Date(a.date)) / 86400000);
+        if (dayGap > DATE_WINDOW_DAYS) break; // sorted by date — no later j can be closer
+        const sameAmount = Math.abs(a.amount) === Math.abs(b.amount);
+        const sameCounterparty = normalizeName(a.counterparty) === normalizeName(b.counterparty) && normalizeName(a.counterparty) !== '';
+        if (sameAmount && sameCounterparty) {
+          pairs.push({ a, b, dayGap });
+        }
+      }
+    }
+
+    if (pairs.length === 0) {
+      return [new Evidence({
+        sourceTool: 'duplicate_detection', riskArea: 'purchases_payments',
+        finding: `No duplicate same-amount/same-payee payments found within a ${DATE_WINDOW_DAYS}-day window across ${txns.length} transactions.`,
+        severity: 'low', confidence: 0.3, supportingData: { transactionCount: txns.length }
+      })];
+    }
+
+    const totalDuplicated = pairs.reduce((s, p) => s + Math.abs(p.a.amount), 0);
+    const sample = pairs.slice(0, 5).map((p) => ({
+      counterparty: p.a.counterparty, amount: round(p.a.amount, 2), dates: [p.a.date, p.b.date], dayGap: round(p.dayGap, 1)
+    }));
+
+    return [new Evidence({
+      sourceTool: 'duplicate_detection',
+      riskArea: 'purchases_payments',
+      finding: `${pairs.length} likely duplicate payment pair(s) detected (same payee, same amount, within ${DATE_WINDOW_DAYS} days) totaling ~${fmtMoney(totalDuplicated, data.currency)} — consistent with double-payment error or deliberate duplicate-invoice fraud.`,
+      severity: pairs.length >= 3 ? 'high' : 'medium',
+      confidence: pairs.length >= 3 ? 0.68 : 0.5,
+      supportingData: { pairCount: pairs.length, totalDuplicatedAmount: round(totalDuplicated, 2), sample }
+    })];
+  }
+
+  function normalizeName(s) { return String(s || '').trim().toLowerCase().replace(/\s+/g, ' '); }
+
+  // ---------------------------------------------------------------------
+  // 9. Statistical outlier detection on transaction amounts
+  //    Z-score + IQR (Tukey fences) — either method flags a candidate;
+  //    items flagged by BOTH are elevated to high severity.
+  // ---------------------------------------------------------------------
+  function statisticalOutliers(data) {
+    const txns = (data.transactions || []).filter((t) => isFinite(t.amount));
+    if (txns.length < 8) {
+      return [new Evidence({
+        sourceTool: 'statistical_outliers', riskArea: 'transaction_integrity',
+        finding: 'Outlier analysis requires ≥8 transactions for a meaningful distribution — insufficient data.',
+        severity: 'low', confidence: 0.2, supportingData: { count: txns.length }
+      })];
+    }
+
+    const amounts = txns.map((t) => Math.abs(t.amount));
+    const n = amounts.length;
+    const mean = amounts.reduce((s, v) => s + v, 0) / n;
+    const variance = amounts.reduce((s, v) => s + (v - mean) ** 2, 0) / n;
+    const stdDev = Math.sqrt(variance);
+
+    const sortedAmounts = [...amounts].sort((a, b) => a - b);
+    const q1 = quantile(sortedAmounts, 0.25);
+    const q3 = quantile(sortedAmounts, 0.75);
+    const iqr = q3 - q1;
+    const lowFence = q1 - 1.5 * iqr;
+    const highFence = q3 + 1.5 * iqr;
+
+    const flagged = [];
+    txns.forEach((t) => {
+      const abs = Math.abs(t.amount);
+      const z = stdDev > 0 ? (abs - mean) / stdDev : 0;
+      const zFlag = Math.abs(z) > 3;
+      const iqrFlag = abs < lowFence || abs > highFence;
+      if (zFlag || iqrFlag) {
+        flagged.push({
+          id: t.id, date: t.date, counterparty: t.counterparty, amount: round(t.amount, 2),
+          zScore: round(z, 2), bothMethods: zFlag && iqrFlag
+        });
+      }
+    });
+
+    if (flagged.length === 0) {
+      return [new Evidence({
+        sourceTool: 'statistical_outliers', riskArea: 'transaction_integrity',
+        finding: `No statistically anomalous transaction amounts found across ${n} transactions (|Z| ≤ 3, within Tukey IQR fences).`,
+        severity: 'low', confidence: 0.35, supportingData: { transactionCount: n, mean: round(mean, 2), stdDev: round(stdDev, 2) }
+      })];
+    }
+
+    const highConfidence = flagged.filter((f) => f.bothMethods);
+    const rate = flagged.length / n;
+    const severity = highConfidence.length > 0 && rate < 0.1 ? 'high' : rate >= 0.15 ? 'medium' : 'medium';
+
+    return [new Evidence({
+      sourceTool: 'statistical_outliers',
+      riskArea: 'transaction_integrity',
+      finding: `${flagged.length} statistically anomalous transaction(s) (${pct(rate)} of ledger) detected via Z-score/IQR — ${highConfidence.length} confirmed by both methods and warrant manual review.`,
+      severity,
+      confidence: highConfidence.length > 0 ? 0.62 : 0.48,
+      supportingData: {
+        transactionCount: n, flaggedCount: flagged.length, bothMethodsCount: highConfidence.length,
+        mean: round(mean, 2), stdDev: round(stdDev, 2), iqrLowFence: round(lowFence, 2), iqrHighFence: round(highFence, 2),
+        sample: flagged.sort((a, b) => Math.abs(b.zScore) - Math.abs(a.zScore)).slice(0, 8)
+      }
+    })];
+  }
+
+  function quantile(sortedArr, q) {
+    const pos = (sortedArr.length - 1) * q;
+    const base = Math.floor(pos);
+    const rest = pos - base;
+    return sortedArr[base + 1] !== undefined
+      ? sortedArr[base] + rest * (sortedArr[base + 1] - sortedArr[base])
+      : sortedArr[base];
+  }
+
+  // ---------------------------------------------------------------------
+  // 10. Liquidity / leverage / efficiency ratio analysis
+  //     Classic analytical-procedures ratio set (SAS 99 "think like a
+  //     fraudster" analytical review), trended year-over-year where
+  //     ≥2 years are available.
+  // ---------------------------------------------------------------------
+  function liquidityRatios(data) {
+    const years = data.years;
+    if (!years.length) {
+      return [new Evidence({
+        sourceTool: 'liquidity_ratios', riskArea: 'financial_health',
+        finding: 'Ratio analysis requires at least 1 year of financials.',
+        severity: 'low', confidence: 0.2
+      })];
+    }
+    const t = years[years.length - 1];
+    const p = years.length >= 2 ? years[years.length - 2] : null;
+
+    const currentRatio = safeDiv(t.currentAssets, t.currentLiabilities);
+    const quickRatio = isFinite(t.inventory)
+      ? safeDiv(t.currentAssets - t.inventory, t.currentLiabilities)
+      : NaN;
+    const bookEquity = t.totalAssets - t.totalLiabilities;
+    const debtToEquity = safeDiv(t.totalLiabilities, bookEquity);
+    const assetTurnover = safeDiv(t.revenue, t.totalAssets);
+    const receivablesTurnover = safeDiv(t.revenue, t.receivables);
+
+    const evidence = [];
+    const flags = [];
+    if (isFinite(currentRatio) && currentRatio < 1) flags.push(`current ratio ${round(currentRatio, 2)} (<1.0 — current liabilities exceed current assets)`);
+    if (isFinite(debtToEquity) && debtToEquity > 2) flags.push(`debt-to-equity ${round(debtToEquity, 2)} (highly leveraged)`);
+    if (isFinite(quickRatio) && quickRatio < 0.5) flags.push(`quick ratio ${round(quickRatio, 2)} (weak immediate liquidity)`);
+
+    let trendNote = '';
+    if (p) {
+      const priorCurrentRatio = safeDiv(p.currentAssets, p.currentLiabilities);
+      if (isFinite(currentRatio) && isFinite(priorCurrentRatio) && priorCurrentRatio - currentRatio > 0.3) {
+        flags.push(`current ratio deteriorated from ${round(priorCurrentRatio, 2)} to ${round(currentRatio, 2)} year-over-year`);
+      }
+      trendNote = ` (prior year current ratio ${round(priorCurrentRatio, 2)}).`;
+    }
+
+    const material = flags.length > 0;
+    evidence.push(new Evidence({
+      sourceTool: 'liquidity_ratios',
+      riskArea: 'financial_health',
+      finding: material
+        ? `Liquidity/leverage ratios show weakness: ${flags.join('; ')}.${trendNote}`
+        : `Liquidity and leverage ratios within normal ranges — current ratio ${isFinite(currentRatio) ? round(currentRatio, 2) : 'n/a'}, debt-to-equity ${isFinite(debtToEquity) ? round(debtToEquity, 2) : 'n/a'}.${trendNote}`,
+      severity: material ? (flags.length >= 2 ? 'high' : 'medium') : 'low',
+      confidence: material ? 0.55 : 0.35,
+      supportingData: {
+        year: t.year,
+        currentRatio: isFinite(currentRatio) ? round(currentRatio, 3) : null,
+        quickRatio: isFinite(quickRatio) ? round(quickRatio, 3) : null,
+        debtToEquity: isFinite(debtToEquity) ? round(debtToEquity, 3) : null,
+        assetTurnover: isFinite(assetTurnover) ? round(assetTurnover, 3) : null,
+        receivablesTurnover: isFinite(receivablesTurnover) ? round(receivablesTurnover, 3) : null
+      }
+    }));
+
+    return evidence;
+  }
+
+  // ---------------------------------------------------------------------
+  // 11. Payroll cycle fraud scan (Personnel & Payroll cycle)
+  //     Ghost-employee indicators: duplicate SSN / bank account across
+  //     otherwise-distinct employee records, and terminated employees
+  //     with no termination date reconciliation.
+  //     Expects optional data.payroll: [{ employeeId, name, department,
+  //       salary, hireDate, terminationDate, bankAccount, ssn, address }]
+  // ---------------------------------------------------------------------
+  function payrollFraudScan(data) {
+    const payroll = data.payroll || [];
+    if (payroll.length === 0) {
+      return [new Evidence({
+        sourceTool: 'payroll_fraud', riskArea: 'personnel_payroll',
+        finding: 'No payroll/employee master data supplied — payroll cycle tests skipped.',
+        severity: 'low', confidence: 0.15, supportingData: { count: 0 }
+      })];
+    }
+
+    const evidence = [];
+    const bySsn = groupBy(payroll.filter((e) => e.ssn), (e) => String(e.ssn).trim());
+    const byBank = groupBy(payroll.filter((e) => e.bankAccount), (e) => String(e.bankAccount).trim());
+
+    const dupSsn = Object.values(bySsn).filter((g) => g.length > 1);
+    const dupBank = Object.values(byBank).filter((g) => g.length > 1);
+
+    if (dupSsn.length > 0) {
+      const names = dupSsn.flatMap((g) => g.map((e) => e.name)).slice(0, 10);
+      evidence.push(new Evidence({
+        sourceTool: 'payroll_ghost_ssn',
+        riskArea: 'personnel_payroll',
+        finding: `${dupSsn.length} SSN(s) shared across ${dupSsn.reduce((s, g) => s + g.length, 0)} employee records (e.g. ${names.slice(0, 4).join(', ')}) — classic ghost-employee fingerprint.`,
+        severity: 'critical',
+        confidence: 0.75,
+        supportingData: { duplicateGroups: dupSsn.length, employees: names }
+      }));
+    }
+
+    if (dupBank.length > 0) {
+      const names = dupBank.flatMap((g) => g.map((e) => e.name)).slice(0, 10);
+      evidence.push(new Evidence({
+        sourceTool: 'payroll_shared_bank',
+        riskArea: 'personnel_payroll',
+        finding: `${dupBank.length} bank account(s) shared across ${dupBank.reduce((s, g) => s + g.length, 0)} employee records (e.g. ${names.slice(0, 4).join(', ')}) — payments may be routing to a single controlling party.`,
+        severity: 'high',
+        confidence: 0.65,
+        supportingData: { duplicateGroups: dupBank.length, employees: names }
+      }));
+    }
+
+    const today = new Date();
+    const paidAfterTermination = payroll.filter((e) => {
+      if (!e.terminationDate) return false;
+      const term = new Date(e.terminationDate);
+      return isFinite(term.getTime()) && term < today && e.status !== 'terminated_removed';
+    });
+    if (paidAfterTermination.length > 0) {
+      evidence.push(new Evidence({
+        sourceTool: 'payroll_terminated_active',
+        riskArea: 'personnel_payroll',
+        finding: `${paidAfterTermination.length} employee(s) show a termination date in the past but remain in the active payroll extract (e.g. ${paidAfterTermination.slice(0, 4).map((e) => e.name).join(', ')}) — verify they were removed from the pay run.`,
+        severity: 'high',
+        confidence: 0.6,
+        supportingData: { count: paidAfterTermination.length, employees: paidAfterTermination.slice(0, 10).map((e) => e.name) }
+      }));
+    }
+
+    const missingIdentity = payroll.filter((e) => !e.ssn && !e.address);
+    if (missingIdentity.length > 0) {
+      evidence.push(new Evidence({
+        sourceTool: 'payroll_missing_identity',
+        riskArea: 'personnel_payroll',
+        finding: `${missingIdentity.length} employee record(s) lack both SSN and address — insufficient identity verification for payroll disbursement.`,
+        severity: 'medium',
+        confidence: 0.45,
+        supportingData: { count: missingIdentity.length }
+      }));
+    }
+
+    if (evidence.length === 0) {
+      evidence.push(new Evidence({
+        sourceTool: 'payroll_fraud', riskArea: 'personnel_payroll',
+        finding: `No ghost-employee indicators (duplicate SSN/bank account, stale terminations, missing identity) found across ${payroll.length} payroll record(s).`,
+        severity: 'low', confidence: 0.35, supportingData: { count: payroll.length }
+      }));
+    }
+    return evidence;
+  }
+
+  function groupBy(arr, keyFn) {
+    const out = {};
+    arr.forEach((item) => {
+      const k = keyFn(item);
+      (out[k] = out[k] || []).push(item);
+    });
+    return out;
+  }
+
+  // ---------------------------------------------------------------------
+  // 12. Temporal anomaly scan — weekend/holiday postings & end-of-period
+  //     spikes (classic manual-override / cutoff-manipulation signatures).
+  // ---------------------------------------------------------------------
+  const US_FIXED_HOLIDAYS = ['01-01', '07-04', '12-25']; // month-day, deliberately conservative set
+
+  function temporalAnomalyScan(data) {
+    const txns = (data.transactions || []).filter((t) => t.date);
+    if (txns.length < 15) {
+      return [new Evidence({
+        sourceTool: 'temporal_anomaly', riskArea: 'transaction_integrity',
+        finding: 'Temporal anomaly scan requires ≥15 dated transactions — insufficient data.',
+        severity: 'low', confidence: 0.2, supportingData: { count: txns.length }
+      })];
+    }
+
+    const dated = txns.map((t) => ({ t, d: new Date(t.date) })).filter((x) => isFinite(x.d.getTime()));
+    const weekend = dated.filter((x) => { const day = x.d.getUTCDay(); return day === 0 || day === 6; });
+    const holiday = dated.filter((x) => US_FIXED_HOLIDAYS.includes(x.d.toISOString().slice(5, 10)));
+
+    // End-of-period: last 3 calendar days of any month, grouped to compare
+    // that window's transaction volume against the month's daily average.
+    const byMonth = groupBy(dated, (x) => `${x.d.getUTCFullYear()}-${x.d.getUTCMonth()}`);
+    const eopSpikeMonths = [];
+    Object.entries(byMonth).forEach(([month, items]) => {
+      if (items.length < 5) return;
+      const lastDayOfMonth = new Date(Date.UTC(items[0].d.getUTCFullYear(), items[0].d.getUTCMonth() + 1, 0)).getUTCDate();
+      const eopCount = items.filter((x) => lastDayOfMonth - x.d.getUTCDate() < 3).length;
+      const dailyAvg = items.length / lastDayOfMonth;
+      if (eopCount > dailyAvg * 3 * 2.5) { // eop window (3 days) should hold ~3x daily avg normally; flag if >2.5x that
+        eopSpikeMonths.push({ month, eopCount, monthTotal: items.length });
+      }
+    });
+
+    const evidence = [];
+    // Baseline: 2 of every 7 calendar days are a weekend (~28.6%), so any
+    // ledger with dates spread roughly uniformly across the year will show
+    // a weekend rate near that by chance alone. Only flag a rate that is
+    // materially above that natural baseline — a plain percentage cutoff
+    // below ~40% would false-positive on ordinary, non-anomalous data.
+    const WEEKEND_BASELINE = 2 / 7;
+    const weekendRate = weekend.length / dated.length;
+    if (weekendRate > WEEKEND_BASELINE + 0.15) {
+      const high = weekendRate > WEEKEND_BASELINE + 0.3;
+      evidence.push(new Evidence({
+        sourceTool: 'temporal_weekend',
+        riskArea: 'transaction_integrity',
+        finding: `${weekend.length} transaction(s) (${pct(weekendRate)}) posted on a weekend — materially above the ~28.6% expected by chance, and worth verifying against manual-override/journal-entry logs.`,
+        severity: high ? 'high' : 'medium',
+        confidence: high ? 0.58 : 0.42,
+        supportingData: { weekendCount: weekend.length, totalCount: dated.length, rate: round(weekendRate, 3), expectedBaseline: round(WEEKEND_BASELINE, 3) }
+      }));
+    }
+    if (holiday.length > 0) {
+      evidence.push(new Evidence({
+        sourceTool: 'temporal_holiday',
+        riskArea: 'transaction_integrity',
+        finding: `${holiday.length} transaction(s) posted on a recognized holiday — unusual timing warranting review of who initiated/approved them.`,
+        severity: 'medium',
+        confidence: 0.5,
+        supportingData: { count: holiday.length }
+      }));
+    }
+    if (eopSpikeMonths.length > 0) {
+      evidence.push(new Evidence({
+        sourceTool: 'temporal_eop_spike',
+        riskArea: 'transaction_integrity',
+        finding: `${eopSpikeMonths.length} month(s) show a disproportionate transaction spike in the final 3 days of the period (e.g. ${eopSpikeMonths[0].eopCount} of ${eopSpikeMonths[0].monthTotal} txns) — consistent with cutoff manipulation or period-end revenue/expense stuffing.`,
+        severity: 'high',
+        confidence: 0.6,
+        supportingData: { flaggedMonths: eopSpikeMonths.length, sample: eopSpikeMonths.slice(0, 6) }
+      }));
+    }
+
+    if (evidence.length === 0) {
+      evidence.push(new Evidence({
+        sourceTool: 'temporal_anomaly', riskArea: 'transaction_integrity',
+        finding: `No material weekend/holiday/period-end timing anomalies found across ${dated.length} dated transactions.`,
+        severity: 'low', confidence: 0.3, supportingData: { count: dated.length }
+      }));
+    }
+    return evidence;
+  }
+
+  // ---------------------------------------------------------------------
   // Tool registry — keyed by the string used in InvestigationStep.tool
   // ---------------------------------------------------------------------
   global.ForensicTools = {
@@ -469,7 +850,12 @@
       receivables: { label: 'Receivables & DSO trend', fn: receivablesAnalysis, riskAreas: ['revenue_recognition'] },
       related_party: { label: 'Related-party & circular-flow scan', fn: relatedPartyAnalysis, riskAreas: ['related_parties'] },
       jurisdiction_risk: { label: 'High-risk jurisdiction scan', fn: jurisdictionRiskAnalysis, riskAreas: ['aml_jurisdiction'] },
-      margin: { label: 'Gross margin trend analysis', fn: marginAnalysis, riskAreas: ['earnings_quality'] }
+      margin: { label: 'Gross margin trend analysis', fn: marginAnalysis, riskAreas: ['earnings_quality'] },
+      duplicate_detection: { label: 'Duplicate payment/invoice detection', fn: duplicateDetection, riskAreas: ['purchases_payments'] },
+      statistical_outliers: { label: 'Statistical outlier scan (Z-score/IQR)', fn: statisticalOutliers, riskAreas: ['transaction_integrity'] },
+      liquidity_ratios: { label: 'Liquidity, leverage & efficiency ratios', fn: liquidityRatios, riskAreas: ['financial_health'] },
+      payroll_fraud: { label: 'Payroll cycle fraud scan (ghost employees)', fn: payrollFraudScan, riskAreas: ['personnel_payroll'] },
+      temporal_anomaly: { label: 'Temporal anomaly scan (weekend/holiday/period-end)', fn: temporalAnomalyScan, riskAreas: ['transaction_integrity'] }
     },
     run(toolKey, data, params) {
       const tool = this.registry[toolKey];

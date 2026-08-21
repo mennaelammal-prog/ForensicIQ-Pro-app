@@ -7,7 +7,7 @@
 - **File import problem — solved**: The original app had no working "attach file" affordance. This build adds a real, always-visible import surface directly inside the app (drag & drop, click-to-browse, paste-to-import, manual entry, sample dataset) — no dependency on the Genspark chat attachment button at all.
 
 ## Features Implemented
-- ✅ **File Import** — drag & drop or click-to-browse CSV / XLSX / XLS / JSON (parsed **client-side** via SheetJS, no upload to any server), paste-to-import CSV/JSON text, manual 2-year entry form, and a seeded "Load Sample Case" demo dataset (with an intentional circular payment chain + Benford skew for demoing red flags).
+- ✅ **File Import** — drag & drop or click-to-browse CSV / XLSX / XLS / JSON (parsed **client-side** via SheetJS, no upload to any server), paste-to-import CSV/JSON text, manual 2-year entry form, and a seeded "Load Sample Case" demo dataset (with an intentional circular payment chain, Benford skew, a duplicate payment pair, a statistical-outlier transaction, and a payroll extract with two ghost-employee patterns, for demoing red flags across every tool).
 - ✅ **Structured data models** — `InvestigationPlan`, `InvestigationStep`, `Evidence`, `CritiqueResult` (typed JS classes, never free-text plans).
 - ✅ **Real forensic tool modules** (actual formulas, not mocked):
   - Beneish M-Score (8-variable earnings-manipulation model, with DSRI/TATA/SGAI drill-down)
@@ -17,6 +17,11 @@
   - Related-party transaction materiality + circular payment-flow graph detection (DFS cycle search)
   - High-risk / secrecy-jurisdiction transaction scan
   - Gross margin trend anomaly detection
+  - Duplicate payment/invoice detection (composite-key match: same payee + same amount within a 5-day window — Purchases & Payments cycle)
+  - Statistical outlier scan on transaction amounts (Z-score + Tukey IQR fences, either method flags, both methods elevates severity)
+  - Liquidity, leverage & efficiency ratio analysis (current ratio, quick ratio when inventory is supplied, debt-to-equity, asset/receivables turnover, trended YoY)
+  - Payroll cycle fraud scan — ghost-employee indicators (duplicate SSN, shared bank account, stale terminations still in the active extract, missing identity fields); runs only when a payroll data source is supplied
+  - Temporal anomaly scan (weekend/holiday postings measured against the natural ~28.6% calendar baseline, and end-of-period transaction-volume spikes — cutoff-manipulation signatures)
 - ✅ **Corroboration engine** — evidence only reaches "strong" status when ≥2 independent tools agree (same tool can never self-corroborate); confidence is boosted by corroboration count, capped at 0.97.
 - ✅ **Reflexion loop** — up to 3 iterations; Planner replans around strong evidence between iterations.
 - ✅ **Escalation triggers** — confidence < 60% with a critical finding, OR 3+ iterations without reaching 80% confidence, OR the Critic decides `escalate` ⇒ report is flagged "Requires Human Review".
@@ -34,8 +39,9 @@
   - `GET  /api/memory/cases` — list recent cases (for the Case History modal)
 
 ## Data Architecture
-- **Financial statement model** (per year): `revenue, cogs, sga, netIncome, totalAssets, currentAssets, currentLiabilities, totalLiabilities, receivables, ppe, depreciation, ltDebt, cashFlowOps, retainedEarnings, ebit, marketValueEquity`
+- **Financial statement model** (per year): `revenue, cogs, sga, netIncome, totalAssets, currentAssets, currentLiabilities, totalLiabilities, receivables, ppe, depreciation, ltDebt, cashFlowOps, retainedEarnings, ebit, marketValueEquity, inventory` (inventory is optional — supplying it enables the quick-ratio calculation)
 - **Transaction ledger model**: `date, description, counterparty, amount, account, isRelatedParty`
+- **Payroll master model** (optional — enables the payroll fraud scan): `employeeId, name, department, salary, hireDate, terminationDate, bankAccount, ssn, address`. Detected automatically from a sheet/CSV named like "payroll"/"employees"/"personnel", from rows containing SSN + salary/name columns, or from a `payroll` array in combined JSON input.
 - **Storage**:
   - All forensic computation runs **entirely client-side** in the browser — no financial data is ever sent to the server.
   - **Cloudflare D1** (`webapp-production` database, table `case_memories`) stores only compact, anonymized case *summaries* (confidence, key findings, recommendations, evidence metadata) to power memory-augmented planning across sessions.
@@ -68,14 +74,16 @@ To test in the live app: download any file above, drag it onto the drop zone (or
 - **Status**: ✅ Live — deployed and verified (page load, `/api/health`, `/api/memory/cases`, static assets all return 200; zero JS console errors)
 - **Tech Stack**: Hono + TypeScript (backend/API) · Vanilla JS agent/tools engine (frontend, CDN-free logic) · Tailwind CSS (CDN) · Chart.js, SheetJS, dayjs (CDN) · Cloudflare D1 (case memory, managed database `d0b6a827-6055-413a-a96b-ad285906a11c-db`)
 - **Local dev**: `npm run build && pm2 start ecosystem.config.cjs` (wrangler pages dev with local D1)
-- **Last Updated**: 2026-07-15
+- **Last Updated**: 2026-08-21
 
 ## Known Fixes Applied
 - **Fixed**: `requiresHumanReview` was previously flagged `true` for a confident "stop" decision (no strong signals — likely a false positive) whenever raw confidence was below 60%, even though "stop" is meant to be a conclusive negative finding. Now human review is only triggered by an actual `escalate` decision.
 - **Fixed**: the Planner's replan fallback used to re-run the same tool with an unused `extended` parameter when no genuinely new follow-up step existed, producing exact-duplicate Evidence entries (and duplicated Key Findings) across iterations. The Planner now recognizes when no new corroborating step is available and lets the Critic's existing max-iterations escalation path handle natural convergence instead.
+- **Fixed** (while adding the temporal anomaly scan): an initial version flagged "elevated weekend activity" against a flat 12% threshold, which false-positives on any ledger with roughly calendar-uniform transaction dates — 2 of every 7 days are naturally a weekend (~28.6%), so ordinary, non-anomalous data regularly exceeded 12%. The threshold now compares the observed rate against that natural baseline and only flags a material deviation above it (validated against all 5 `test-data/` fixtures plus the sample dataset — no decision outcome changed except the removal of this false positive).
 
 ## Not Yet Implemented / Next Steps
 - Real LLM-backed Planner/Critic (current agents use deterministic heuristics — scaffolded for swapping in GPT-4/Claude per the original architecture notes)
 - Chart.js visualizations of multi-year trend lines (library is loaded but not yet wired into the UI)
 - PDF export of the investigation report (JSON export is implemented)
+- Further cycle-specific fraud tests from the broader forensic-accounting framework this module is scoped against (12 tools implemented so far): inventory-cycle tests (shrinkage analysis, physical-count variance, negative-balance detection), vendor-master red flags (PO-Box/employee-address matches, near-duplicate vendor names), a relationship/collusion network graph beyond the existing circular-flow DFS, and a damage-quantification module (direct loss, consequential damages, mitigation factors) for the final report
 - Multi-entity portfolio view / batch investigations
