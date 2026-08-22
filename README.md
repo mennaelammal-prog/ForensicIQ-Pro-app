@@ -72,11 +72,19 @@ To test in the live app: download any file above, drag it onto the drop zone (or
 5. Click **Case History** in the header to review prior investigations stored in memory.
 
 ## Deployment
-- **Platform**: Cloudflare Workers for Platform (Genspark-hosted account), Hono framework, edge runtime
-- **Status**: ✅ Live — deployed and verified (page load, `/api/health`, `/api/memory/cases`, static assets all return 200; zero JS console errors)
-- **Tech Stack**: Hono + TypeScript (backend/API) · Vanilla JS agent/tools engine (frontend, CDN-free logic) · Tailwind CSS (CDN) · Chart.js, SheetJS, dayjs (CDN) · Cloudflare D1 (case memory, managed database `d0b6a827-6055-413a-a96b-ad285906a11c-db`)
+- **Original platform**: Cloudflare Workers for Platform (Genspark-hosted account), Hono framework, edge runtime. That deployment is a separate system from this GitHub repo (no CI/CD ever connected the two) and reflects an older commit — see below for wiring up this repo's own deploy.
+- **Tech Stack**: Hono + TypeScript (backend/API) · Vanilla JS agent/tools engine (frontend, CDN-free logic) · Tailwind CSS (CDN) · Chart.js, SheetJS, dayjs (CDN) · Cloudflare D1 (case memory)
 - **Local dev**: `npm run build && pm2 start ecosystem.config.cjs` (wrangler pages dev with local D1)
-- **Last Updated**: 2026-08-21
+
+### CI/CD — GitHub Actions → Cloudflare Pages
+`.github/workflows/deploy.yml` deploys `main` to Cloudflare Pages on every push (or manually via the Actions tab's "Run workflow"). One-time setup on your own Cloudflare account before the first run:
+1. Create the D1 database: `npx wrangler d1 create webapp-production`, then paste the returned `database_id` into `wrangler.jsonc` (replacing `PLACEHOLDER_WILL_BE_SET_AT_DEPLOY`) and apply the schema: `npx wrangler d1 migrations apply webapp-production --remote`.
+2. In the repo's **Settings → Secrets and variables → Actions**, add two repository secrets:
+   - `CLOUDFLARE_API_TOKEN` — a token with **Cloudflare Pages: Edit** permission (Cloudflare dashboard → My Profile → API Tokens → Create Token)
+   - `CLOUDFLARE_ACCOUNT_ID` — shown on the Cloudflare dashboard's Workers & Pages overview page
+
+Until step 1 is done, the workflow's deploy step will fail at D1 binding validation; the app itself falls back to `localStorage` for case memory if D1 is unreachable, so the core investigation flow doesn't depend on it.
+- **Last Updated**: 2026-08-22
 
 ## Known Fixes Applied
 - **Fixed**: `requiresHumanReview` was previously flagged `true` for a confident "stop" decision (no strong signals — likely a false positive) whenever raw confidence was below 60%, even though "stop" is meant to be a conclusive negative finding. Now human review is only triggered by an actual `escalate` decision.
