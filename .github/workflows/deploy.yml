@@ -1,0 +1,51 @@
+name: Deploy to Cloudflare Pages
+
+# One-time setup required before this workflow can succeed (see README's
+# "Deployment" section for the full walkthrough):
+#   1. In your Cloudflare account, create a D1 database:
+#        npx wrangler d1 create webapp-production
+#      then copy the returned database_id into wrangler.jsonc, replacing
+#      the "PLACEHOLDER_WILL_BE_SET_AT_DEPLOY" value, and apply the schema:
+#        npx wrangler d1 migrations apply webapp-production --remote
+#   2. In the GitHub repo: Settings -> Secrets and variables -> Actions,
+#      add two repository secrets:
+#        CLOUDFLARE_API_TOKEN   — a token with "Cloudflare Pages: Edit"
+#                                  permission (Cloudflare dashboard ->
+#                                  My Profile -> API Tokens -> Create Token)
+#        CLOUDFLARE_ACCOUNT_ID  — found on the Cloudflare dashboard's
+#                                  right sidebar (Workers & Pages overview)
+#
+# Until step 1 is done, the deploy step below will fail at the D1 binding
+# validation — the Pages project + static assets are otherwise unaffected
+# by that; app.js falls back to localStorage for case memory if D1 isn't
+# reachable, per README.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Deploy to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy dist --project-name=webapp

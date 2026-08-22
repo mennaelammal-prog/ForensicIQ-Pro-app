@@ -13,9 +13,12 @@
  * Expected input shapes (flexible column naming, case-insensitive):
  *   Financials sheet/CSV: year, revenue, cogs, sga, netIncome, totalAssets,
  *     currentAssets, currentLiabilities, totalLiabilities, receivables, ppe,
- *     depreciation, ltDebt, cashFlowOps, retainedEarnings, ebit, marketValueEquity
+ *     depreciation, ltDebt, cashFlowOps, retainedEarnings, ebit, marketValueEquity,
+ *     inventory (optional — enables the quick-ratio calculation)
  *   Transactions sheet/CSV: date, description, counterparty, amount, account, isRelatedParty
- *   JSON: { entityName, industry, currency, years:[...], transactions:[...] }
+ *   Payroll sheet/CSV (optional): employeeId, name, department, salary, hireDate,
+ *     terminationDate, bankAccount, ssn, address
+ *   JSON: { entityName, industry, currency, years:[...], transactions:[...], payroll:[...] }
  */
 (function (global) {
   'use strict';
@@ -37,7 +40,8 @@
     cashFlowOps: ['cashflowops', 'operatingcashflow', 'cfo', 'cashfromoperations'],
     retainedEarnings: ['retainedearnings'],
     ebit: ['ebit', 'operatingincome'],
-    marketValueEquity: ['marketvalueequity', 'marketcap', 'marketcapitalization']
+    marketValueEquity: ['marketvalueequity', 'marketcap', 'marketcapitalization'],
+    inventory: ['inventory', 'inventories', 'merchandiseinventory']
   };
 
   const TXN_ALIASES = {
@@ -47,6 +51,18 @@
     amount: ['amount', 'value', 'total'],
     account: ['account', 'fromaccount', 'entity', 'source'],
     isRelatedParty: ['isrelatedparty', 'relatedparty', 'related']
+  };
+
+  const PAYROLL_ALIASES = {
+    employeeId: ['employeeid', 'empid', 'id'],
+    name: ['name', 'employeename', 'fullname'],
+    department: ['department', 'dept'],
+    salary: ['salary', 'annualsalary', 'pay', 'compensation'],
+    hireDate: ['hiredate', 'startdate'],
+    terminationDate: ['terminationdate', 'termdate', 'enddate'],
+    bankAccount: ['bankaccount', 'account', 'accountnumber', 'directdepositaccount'],
+    ssn: ['ssn', 'socialsecuritynumber', 'nationalid'],
+    address: ['address', 'homeaddress']
   };
 
   function normalizeKey(k) {
@@ -102,6 +118,29 @@
     }).filter((t) => t.amount !== 0 || t.description);
   }
 
+  function rowsToPayroll(rows) {
+    return rows.map((r) => {
+      const m = mapRow(r, PAYROLL_ALIASES);
+      return {
+        employeeId: m.employeeId || '',
+        name: m.name || '',
+        department: m.department || '',
+        salary: toNumber(m.salary),
+        hireDate: m.hireDate || '',
+        terminationDate: m.terminationDate || '',
+        bankAccount: m.bankAccount || '',
+        ssn: m.ssn || '',
+        address: m.address || ''
+      };
+    }).filter((e) => e.name);
+  }
+
+  function looksLikePayrollRows(rows) {
+    if (!rows.length) return false;
+    const keys = Object.keys(rows[0]).map(normalizeKey);
+    return (keys.includes('ssn') || keys.includes('socialsecuritynumber')) || (keys.includes('salary') && keys.includes('name'));
+  }
+
   function sheetToRows(worksheet) {
     return XLSX.utils.sheet_to_json(worksheet, { defval: '' });
   }
@@ -121,27 +160,40 @@
 
     let years = [];
     let transactions = [];
+    let payroll = [];
 
     // Heuristic: a sheet named like "financials"/"statements" or the FIRST
     // sheet is treated as financials; a sheet named like "transactions"/
-    // "ledger"/"txns" (or the SECOND sheet) is treated as the ledger.
+    // "ledger"/"txns" is treated as the ledger; a sheet named like "payroll"/
+    // "employees"/"personnel" is treated as the payroll master.
     const finIdx = sheetNames.findIndex((n) => /financ|statement|balance|income/.test(n));
     const txnIdx = sheetNames.findIndex((n) => /trans|ledger|txn|journal/.test(n));
+    const payrollIdx = sheetNames.findIndex((n) => /payroll|employee|personnel|staff/.test(n));
 
     const finSheet = wb.Sheets[wb.SheetNames[finIdx >= 0 ? finIdx : 0]];
     if (finSheet) years = rowsToYears(sheetToRows(finSheet));
 
     if (wb.SheetNames.length > 1 || txnIdx >= 0) {
       const idx = txnIdx >= 0 ? txnIdx : 1;
-      const txnSheet = wb.Sheets[wb.SheetNames[idx]];
-      if (txnSheet) transactions = rowsToTransactions(sheetToRows(txnSheet));
+      if (idx !== payrollIdx) {
+        const txnSheet = wb.Sheets[wb.SheetNames[idx]];
+        if (txnSheet) transactions = rowsToTransactions(sheetToRows(txnSheet));
+      }
+    } else if (looksLikePayrollRows(sheetToRows(finSheet))) {
+      payroll = rowsToPayroll(sheetToRows(finSheet));
+      years = [];
     } else if (looksLikeTransactionRows(sheetToRows(finSheet))) {
       // Single-sheet CSV that's actually a transaction ledger, not financials.
       transactions = rowsToTransactions(sheetToRows(finSheet));
       years = [];
     }
 
-    return { years, transactions, entityName: '', industry: '', currency: 'USD' };
+    if (payrollIdx >= 0) {
+      const payrollSheet = wb.Sheets[wb.SheetNames[payrollIdx]];
+      if (payrollSheet) payroll = rowsToPayroll(sheetToRows(payrollSheet));
+    }
+
+    return { years, transactions, payroll, entityName: '', industry: '', currency: 'USD' };
   }
 
   function looksLikeTransactionRows(rows) {
@@ -156,7 +208,8 @@
       industry: json.industry || '',
       currency: json.currency || 'USD',
       years: Array.isArray(json.years) ? rowsToYears(json.years.map(stringifyValues)) : [],
-      transactions: Array.isArray(json.transactions) ? rowsToTransactions(json.transactions.map(stringifyValues)) : []
+      transactions: Array.isArray(json.transactions) ? rowsToTransactions(json.transactions.map(stringifyValues)) : [],
+      payroll: Array.isArray(json.payroll) ? rowsToPayroll(json.payroll.map(stringifyValues)) : []
     };
   }
   function stringifyValues(obj) {
@@ -170,6 +223,7 @@
     const merged = { ...base };
     if (addition.years && addition.years.length) merged.years = addition.years;
     if (addition.transactions && addition.transactions.length) merged.transactions = addition.transactions;
+    if (addition.payroll && addition.payroll.length) merged.payroll = addition.payroll;
     if (addition.entityName) merged.entityName = addition.entityName;
     if (addition.industry) merged.industry = addition.industry;
     if (addition.currency) merged.currency = addition.currency;
@@ -213,12 +267,31 @@
     transactions.push({ id: 'txn_circ2', date: '2024-03-04', description: 'Intercompany transfer', counterparty: 'Atlas Components', amount: 475000, account: 'Nova Freight LLC', isRelatedParty: true });
     transactions.push({ id: 'txn_circ3', date: '2024-03-08', description: 'Intercompany transfer', counterparty: 'Meridian Global Holdings Inc.', amount: 470000, account: 'Atlas Components', isRelatedParty: true });
 
+    // Seed a duplicate-payment pair (same payee, same amount, 2 days apart).
+    transactions.push({ id: 'txn_dup1', date: '2024-05-10', description: 'Invoice #4471 payment', counterparty: 'Brightline Supply', amount: 62_400, account: 'ENTITY', isRelatedParty: false });
+    transactions.push({ id: 'txn_dup2', date: '2024-05-12', description: 'Invoice #4471 payment (resubmit)', counterparty: 'Brightline Supply', amount: 62_400, account: 'ENTITY', isRelatedParty: false });
+
+    // Seed a statistical outlier — an order of magnitude above the normal range.
+    transactions.push({ id: 'txn_outlier1', date: '2024-08-19', description: 'Wire transfer — equipment purchase', counterparty: 'Orion Retail Group', amount: 4_850_000, account: 'ENTITY', isRelatedParty: false });
+
+    // Seed a payroll master with two ghost-employee patterns: a shared SSN
+    // (classic duplicate-identity ghost employee) and a terminated employee
+    // still present in the active extract.
+    const payroll = [
+      { employeeId: 'E1001', name: 'Carla Jennings', department: 'Warehouse', salary: 58_000, hireDate: '2019-04-01', terminationDate: '', bankAccount: 'ACC-88213', ssn: '512-44-9021', address: '14 Birchwood Ln' },
+      { employeeId: 'E1002', name: 'Marcus Whitfield', department: 'Sales', salary: 71_000, hireDate: '2018-09-15', terminationDate: '', bankAccount: 'ACC-40217', ssn: '498-12-7734', address: '902 Fenwick Ave' },
+      { employeeId: 'E1003', name: 'D. Kowalski', department: 'Warehouse', salary: 56_500, hireDate: '2023-01-10', terminationDate: '', bankAccount: 'ACC-71190', ssn: '512-44-9021', address: '' },
+      { employeeId: 'E1004', name: 'Priya Anand', department: 'Finance', salary: 84_000, hireDate: '2017-02-20', terminationDate: '2023-11-30', bankAccount: 'ACC-55302', ssn: '311-90-4488', address: '77 Copperfield Rd' },
+      { employeeId: 'E1005', name: 'Tomas Ruiz', department: 'Operations', salary: 63_000, hireDate: '2020-06-01', terminationDate: '', bankAccount: 'ACC-19944', ssn: '277-65-1123', address: '4 Hollow Creek Dr' }
+    ];
+
     return {
       entityName: 'Meridian Global Holdings Inc.',
       industry: 'Logistics & Distribution',
       currency: 'USD',
       years,
-      transactions
+      transactions,
+      payroll
     };
   }
 
@@ -235,7 +308,7 @@
   // Wires up the always-visible drop zone + browse button + paste handler.
   // --------------------------------------------------------------------
   function initFileImport({ dropZoneEl, fileInputEl, browseButtonEl, onDataset, onError, onFilesReceived }) {
-    let workingDataset = { entityName: '', industry: '', currency: 'USD', years: [], transactions: [] };
+    let workingDataset = { entityName: '', industry: '', currency: 'USD', years: [], transactions: [], payroll: [] };
 
     async function handleFiles(fileList) {
       const files = Array.from(fileList || []);
@@ -282,7 +355,9 @@
         if (text.includes(',') && text.includes('\n')) {
           const wb = XLSX.read(text, { type: 'string' });
           const rows = sheetToRows(wb.Sheets[wb.SheetNames[0]]);
-          if (looksLikeTransactionRows(rows)) {
+          if (looksLikePayrollRows(rows)) {
+            workingDataset = mergeDatasets(workingDataset, { payroll: rowsToPayroll(rows) });
+          } else if (looksLikeTransactionRows(rows)) {
             workingDataset = mergeDatasets(workingDataset, { transactions: rowsToTransactions(rows) });
           } else {
             workingDataset = mergeDatasets(workingDataset, { years: rowsToYears(rows) });
@@ -296,9 +371,9 @@
       getDataset: () => workingDataset,
       setDataset: (d) => { workingDataset = d; onDataset && onDataset(workingDataset); },
       loadSample: () => { workingDataset = sampleDataset(); onDataset && onDataset(workingDataset); return workingDataset; },
-      reset: () => { workingDataset = { entityName: '', industry: '', currency: 'USD', years: [], transactions: [] }; onDataset && onDataset(workingDataset); }
+      reset: () => { workingDataset = { entityName: '', industry: '', currency: 'USD', years: [], transactions: [], payroll: [] }; onDataset && onDataset(workingDataset); }
     };
   }
 
-  global.FileImport = { parseFile, sampleDataset, mergeDatasets, initFileImport, normalizeJsonInput, rowsToYears, rowsToTransactions };
+  global.FileImport = { parseFile, sampleDataset, mergeDatasets, initFileImport, normalizeJsonInput, rowsToYears, rowsToTransactions, rowsToPayroll };
 })(window);

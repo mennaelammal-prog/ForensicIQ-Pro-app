@@ -82,7 +82,7 @@
      * Build the initial InvestigationPlan from triage results.
      * @param {Object} triage - map of toolKey -> Evidence[] from a quick pre-scan
      */
-    async createPlan(caseId, entityName, industry, riskAreas, triage) {
+    async createPlan(caseId, entityName, industry, riskAreas, triage, data) {
       this.log('Planner', `Querying case memory for industry="${industry}"...`, 'info');
       const similarCases = await this.memory.querySimilarCases(industry, riskAreas, 5);
       if (similarCases.length) {
@@ -94,7 +94,7 @@
       const plan = new InvestigationPlan(caseId, entityName, industry, riskAreas);
 
       // Core steps always run — cheap and high-signal.
-      const coreTools = ['beneish', 'altman', 'margin'];
+      const coreTools = ['beneish', 'altman', 'margin', 'liquidity_ratios'];
       coreTools.forEach((tool) => {
         plan.addStep(new InvestigationStep({
           tool, label: ForensicTools.registry[tool].label, riskArea: ForensicTools.registry[tool].riskAreas[0]
@@ -110,7 +110,15 @@
 
       plan.addStep(new InvestigationStep({ tool: 'benford', label: ForensicTools.registry.benford.label, riskArea: 'transaction_integrity' }));
       plan.addStep(new InvestigationStep({ tool: 'related_party', label: ForensicTools.registry.related_party.label, riskArea: 'related_parties' }));
+      plan.addStep(new InvestigationStep({ tool: 'network_analysis', label: ForensicTools.registry.network_analysis.label, riskArea: 'related_parties' }));
       plan.addStep(new InvestigationStep({ tool: 'jurisdiction_risk', label: ForensicTools.registry.jurisdiction_risk.label, riskArea: 'aml_jurisdiction' }));
+      plan.addStep(new InvestigationStep({ tool: 'duplicate_detection', label: ForensicTools.registry.duplicate_detection.label, riskArea: 'purchases_payments' }));
+      plan.addStep(new InvestigationStep({ tool: 'statistical_outliers', label: ForensicTools.registry.statistical_outliers.label, riskArea: 'transaction_integrity' }));
+      plan.addStep(new InvestigationStep({ tool: 'temporal_anomaly', label: ForensicTools.registry.temporal_anomaly.label, riskArea: 'transaction_integrity' }));
+      plan.addStep(new InvestigationStep({ tool: 'capital_expenditures', label: ForensicTools.registry.capital_expenditures.label, riskArea: 'capital_expenditures' }));
+      if ((data && data.payroll && data.payroll.length) || riskAreas.includes('personnel_payroll')) {
+        plan.addStep(new InvestigationStep({ tool: 'payroll_fraud', label: ForensicTools.registry.payroll_fraud.label, riskArea: 'personnel_payroll' }));
+      }
 
       // Prior-case memory nudges priority ordering (learning signal), boosting
       // risk areas that historically corroborated for this industry.
@@ -309,7 +317,7 @@
         evs.forEach((e) => this.log('Triage', `[${tool}] ${e.finding}`, e.severity === 'high' || e.severity === 'critical' ? 'warn' : 'info'));
       });
 
-      let plan = await this.planner.createPlan(caseId, entityName, industry, riskAreas, triage);
+      let plan = await this.planner.createPlan(caseId, entityName, industry, riskAreas, triage, data);
       this.hooks.onPlanUpdate && this.hooks.onPlanUpdate(plan);
 
       let critique = null;
@@ -373,6 +381,11 @@
       if (areas.has('aml_jurisdiction')) recommendations.push('Escalate high-risk-jurisdiction transactions to AML/compliance and legal counsel.');
       if (areas.has('going_concern')) recommendations.push('Assess going-concern disclosures and liquidity contingency plans with management.');
       if (areas.has('earnings_quality')) recommendations.push('Reconcile accrual-based earnings against operating cash flow with the audit committee.');
+      if (areas.has('financial_health')) recommendations.push('Review liquidity and leverage trends with treasury/finance leadership and stress-test near-term obligations.');
+      if (areas.has('purchases_payments')) recommendations.push('Audit the vendor master file and payment-approval workflow for duplicate-invoice controls.');
+      if (areas.has('personnel_payroll')) recommendations.push('Reconcile the payroll register against HR termination records and verify SSN/bank-account uniqueness per employee.');
+      if (areas.has('transaction_integrity')) recommendations.push('Pull manual journal-entry and approval logs for the flagged transactions to confirm business purpose and authorization.');
+      if (areas.has('capital_expenditures')) recommendations.push('Obtain board/lender authorization documentation for financing transactions and verify borrowed funds were used for their stated purpose.');
       if (requiresHumanReview) recommendations.push('Escalate to a senior forensic examiner / legal counsel for human review before drawing conclusions.');
       if (recommendations.length === 0) recommendations.push('No material red flags found — proceed with standard audit procedures.');
 
